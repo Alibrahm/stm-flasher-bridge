@@ -1,0 +1,388 @@
+# MODIFIED SCRIPT WITH FULL CHIP ERASE FUNCTIONALITY
+import sys
+import urllib.parse
+import os
+import requests
+import subprocess
+import serial
+import json
+import time
+import threading
+
+# Ensure console supports UTF-8 if available
+if sys.stdout:
+    sys.stdout.reconfigure(encoding="utf-8")
+
+# Serial Port Configuration
+LOGGING_PORT = "COM88"
+LISTENING_PORT = "COM99"
+BAUD_RATE = 115200
+STM32_CLI = r"C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer\\bin\\STM32_Programmer_CLI.exe"
+
+# Memory addresses
+BOOTLOADER_ADDRESSES = ["0x08000000", "0x08040000"]
+PRODUCTION_ADDRESSES = ["0x08004000", "0x08044000"]
+MAX_RETRIES = 10
+
+
+def init_serial(port):
+    try:
+        return serial.Serial(port, BAUD_RATE, timeout=1)
+    except Exception as e:
+        print(json.dumps(
+            {"status": "error", "message": f"Failed to open {port}", "details": str(e)}))
+        return None
+
+
+ser_log = init_serial(LOGGING_PORT)  # For logging
+ser_listen = init_serial(LISTENING_PORT)  # For listening
+
+raw_input = sys.argv[1].replace("stmflasher://", "").replace("\\", "/")
+params = urllib.parse.parse_qs(raw_input, keep_blank_values=True)
+firmware_type = params.get("firmwareType", ["0"])[0]
+file_name = params.get("fileName", ["firmware.bin"])[0].strip()
+firmware_url = urllib.parse.unquote(
+    params.get("url", [""])[0].strip().strip('"'))
+imei = params.get("imei", ["unknown"])[0].strip()
+
+# Base directory for storing firmware files
+base_dir = os.getenv("LOCALAPPDATA", os.path.expanduser("~"))
+imei_dir = os.path.join(base_dir, "STMFlasher", imei)
+# Ensure IMEI directory exists
+os.makedirs(imei_dir, exist_ok=True)
+# Ensure Production and Bootloader subdirectories exist within the IMEI directory
+production_dir = os.path.join(imei_dir, "Production")
+bootloader_dir = os.path.join(imei_dir, "Bootloader")
+os.makedirs(production_dir, exist_ok=True)
+os.makedirs(bootloader_dir, exist_ok=True)
+# Log file path
+log_file_path = os.path.join(imei_dir, "log.txt")
+# Target directory for firmware download based on firmware type
+target_directory = production_dir if firmware_type == "0" else bootloader_dir
+firmware_path = os.path.join(target_directory, f"{file_name}")
+
+
+class FatalError(Exception):
+    """Raise when we should abort the run cleanly with a logged error."""
+    pass
+
+
+def safe_exit(code: int = 1):
+    """Close serials safely and exit with code."""
+    try:
+        if ser_log and ser_log.is_open:
+            ser_log.close()
+    except Exception:
+        pass
+    try:
+        if ser_listen and ser_listen.is_open:
+            ser_listen.close()
+    except Exception:
+        pass
+    sys.exit(code)
+
+
+def send_log(status, message, stage, details=None):
+    try:
+        log_data = {"status": status, "message": message, "stage": stage}
+        if details is not None:
+            log_data["details"] = details
+        log_json = json.dumps(log_data, ensure_ascii=False)
+    except Exception as e:
+        # As a last resort, fall back to a minimal, ascii-safe log line
+        log_json = json.dumps(
+            {"status": "error", "message": f"Failed to encode log JSON: {e}",
+                "stage": "Logger"},
+            ensure_ascii=True
+        )
+
+    # Mirror to stdout for debugging
+    try:
+        print("Sending log:", log_json, flush=True)
+    except Exception:
+        pass
+
+    # Serial
+    if ser_log and getattr(ser_log, "is_open", False):
+        try:
+            ser_log.write((log_json + "\n").encode("utf-8", errors="replace"))
+        except Exception as e:
+            try:
+                print(json.dumps(
+                    {"status": "warning", "message": "Serial send failed",
+                        "details": str(e)}
+                ))
+            except Exception:
+                pass
+
+    # File
+    try:
+        with open(log_file_path, "a", encoding="utf-8", errors="replace") as log_file:
+            log_file.write(log_json + "\n")
+    except Exception as e:
+        # Don't crash if disk is unwritable
+        try:
+            print(json.dumps(
+                {"status": "warning", "message": "File log failed",
+                    "details": str(e)}
+            ))
+        except Exception:
+            pass
+
+
+
+def listen_for_data():
+    if ser_listen and ser_listen.is_open:
+        try:
+            while True:
+                if ser_listen.in_waiting > 0:
+                    data = ser_listen.readline().decode("utf-8").strip()
+                    if data:
+                        print(f"Received data: {data}")
+                        try:
+                            parsed_data = json.loads(data)
+                            if 'status' in parsed_data:
+                                send_log(parsed_data.get("status", "info"), parsed_data.get(
+                                    "message", ""), parsed_data.get("stage", "Listen"))
+                        except json.JSONDecodeError as e:
+                            send_log("error", "Failed to parse JSON",
+                                     "Listen", {"error": str(e)})
+        except Exception as e:
+            send_log("warning", "Error while listening",
+                     "Listen", {"error": str(e)})
+
+
+listen_thread = threading.Thread(target=listen_for_data)
+listen_thread.daemon = True
+listen_thread.start()
+
+if not firmware_url:
+    send_log("error", "Missing firmware URL", "Parameter Parsing")
+    sys.exit(1)
+
+
+def download_firmware(url, path, retries=9):
+    send_log("info", "Checking for existing firmware file",
+             "Download", {"path": path})
+
+    if os.path.exists(path):
+        send_log("info", "Firmware file already exists, using the local version",
+                 "Download", {"path": path})
+        return True
+
+    send_log("info", "Firmware file does not exist, downloading...",
+             "Download", {"url": url})
+
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(url, stream=True, timeout=10)
+            if response.status_code == 200:
+                total_size = int(response.headers.get('Content-Length', 0))
+                downloaded_size = 0
+
+                with open(path, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                            downloaded_size += len(chunk)
+
+                if downloaded_size == total_size:
+                    send_log("success", "Firmware downloaded successfully", "Download", {
+                        "path": path, "size": downloaded_size})
+                    return True
+                else:
+                    send_log("error", "Download incomplete", "Download", {
+                        "expected_size": total_size, "downloaded_size": downloaded_size})
+                    os.remove(path)
+            else:
+                send_log("error", "Download failed", "Download",
+                         {"status_code": response.status_code})
+                return False
+        except requests.exceptions.RequestException as e:
+            send_log("error", "Request failed", "Download", {"error": str(e)})
+
+        send_log(
+            "warning", f"Download attempt {attempt + 1} failed. Retrying...", "Download")
+        time.sleep(1)
+
+    send_log("error", "Firmware download failed after multiple attempts", "Download")
+    return False
+
+
+def is_stm32_connected():
+    try:
+        result = subprocess.run(
+            f'"{STM32_CLI}" -l', capture_output=True, text=True, check=True, shell=True)
+        return "ST-LINK" in result.stdout
+    except subprocess.CalledProcessError as e:
+        send_log("error", "STM32 connection check failed",
+                 "Device Check", str(e))
+        return False
+
+
+def full_chip_erase(retries=3):
+    """
+    Performs a full chip erase of the STM32 microcontroller.
+    """
+    send_log("info", "Starting full chip erase process...", "Chip Erase")
+    cmd = f'"{STM32_CLI}" -c port=SWD -e all'
+
+    for attempt in range(retries):
+        send_log(
+            "info", f"Erase attempt {attempt + 1}/{retries}", "Chip Erase")
+        try:
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, shell=True, timeout=30)
+
+            if "Mass erase successfully achieved" in result.stdout:
+                send_log(
+                    "success", "Full chip erase completed successfully.", "Chip Erase")
+                return True
+            else:
+                send_log("error", "Chip erase command failed.", "Chip Erase", {
+                    "stdout": result.stdout.strip(),
+                    "stderr": result.stderr.strip()
+                })
+        except subprocess.TimeoutExpired:
+            send_log("error", "Chip erase command timed out.", "Chip Erase")
+        except Exception as e:
+            send_log("error", "An exception occurred during chip erase.",
+                     "Chip Erase", {"error": str(e)})
+
+        time.sleep(2)
+
+    send_log(
+        "error", f"Full chip erase failed after {retries} attempts.", "Chip Erase")
+    return False
+
+
+def flash_firmware(path, addresses, stage, retries=10, final_reset=False):
+    """
+    Programs `path` to each address in `addresses` without resetting between writes.
+    Performs a single reset only if `final_reset` is True (i.e., after Production Flash).
+    Retries the whole set with exponential backoff on failure.
+    """
+    if not os.path.exists(path):
+        send_log("error", "Firmware file not found", stage, {"path": path})
+        return False
+
+    SUCCESS_HINTS = (
+        "Download verified successfully",
+        "File download complete",
+        "Verification OK",
+    )
+
+    for attempt in range(retries):
+        flashed_addresses = []
+        failing_output = None
+
+        for address in addresses:
+            cmd = f'"{STM32_CLI}" -c port=SWD -w "{path}" {address} -v'
+            send_log("info", f"Writing firmware to {address}", stage)
+
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, shell=True, timeout=90
+                )
+                stdout = (result.stdout or "").strip()
+                stderr = (result.stderr or "").strip()
+                ok = (result.returncode == 0) and any(h in stdout for h in SUCCESS_HINTS)
+
+                if ok:
+                    send_log("success", f"Write successful for {address}", stage)
+                    flashed_addresses.append(address)
+                else:
+                    failing_output = {"stdout": stdout[-2000:], "stderr": stderr[-2000:], "rc": result.returncode}
+                    send_log("error", f"Write failed for {address}", stage, failing_output)
+                    break
+
+            except subprocess.TimeoutExpired:
+                failing_output = {"timeout": True, "address": address}
+                send_log("error", "Flashing process timed out", stage, failing_output)
+                break
+            except Exception as e:
+                failing_output = {"exception": str(e), "address": address}
+                send_log("error", "Flashing process failed", stage, failing_output)
+                break
+
+        if set(flashed_addresses) == set(addresses):
+            send_log("success",
+                     f"All {stage} memory addresses flashed successfully: {', '.join(flashed_addresses)}",
+                     stage)
+
+            if final_reset:
+                time.sleep(0.25)  # small settle
+                send_log("info", "All writes complete. Resetting the device.", stage)
+                reset_cmd = f'"{STM32_CLI}" -c port=SWD -rst'
+                try:
+                    reset_result = subprocess.run(
+                        reset_cmd, capture_output=True, text=True, shell=True, timeout=10
+                    )
+                    if reset_result.returncode == 0:
+                        send_log("success", "Device reset successfully.", stage)
+                    else:
+                        send_log("warning", "Reset command returned a non-zero exit code.",
+                                 stage,
+                                 {"stdout": (reset_result.stdout or "").strip()[-1000:],
+                                  "stderr": (reset_result.stderr or "").strip()[-1000:],
+                                  "rc": reset_result.returncode})
+                except Exception as e:
+                    send_log("warning", "Could not reset the device.", stage, {"error": str(e)})
+            else:
+                # Explicitly state we are deferring reset to the Production stage
+                send_log("info", "Writes complete. Deferring reset until Production Flash is done.", stage)
+
+            return True
+
+        delay = min(3 * (2 ** attempt), 15)
+        send_log("warning",
+                 f"Flashing attempt {attempt + 1} failed. Retrying in {delay} seconds...",
+                 stage,
+                 failing_output if failing_output else None)
+        time.sleep(delay)
+
+    send_log("error", f"{stage} firmware flashing failed after multiple attempts.", stage)
+    return False
+
+
+# ------------------- MODIFIED SECTION START -------------------
+# Main execution logic
+if download_firmware(firmware_url, firmware_path):
+    send_log("info", "Download successful, starting flashing process", "Main")
+    # time.sleep(3)
+
+    if is_stm32_connected():
+        # Check the firmware type to decide whether to erase
+        if firmware_type == "1":  # This is the BOOTLOADER
+            send_log("info", "Bootloader flash requested, performing full chip erase first.", "Main")
+            # Erase ONLY if flashing the bootloader
+            if full_chip_erase():
+                send_log("info", "Chip erase successful, proceeding to flash bootloader.", "Main")
+                flash_firmware(firmware_path, BOOTLOADER_ADDRESSES, "Bootloader Flash", final_reset=False)
+            else:
+                # Erase failed, so we abort the process
+                send_log("error", "Aborting bootloader flash due to chip erase failure.", "Main")
+                sys.exit(1)
+
+        elif firmware_type == "0":  # This is the PRODUCTION firmware
+            send_log("info", "Production flash requested, SKIPPING chip erase.", "Main")
+            # Go directly to flashing without erasing
+            flash_firmware(firmware_path, PRODUCTION_ADDRESSES,
+                           "Production Flash", final_reset=True)
+        
+        else:
+            send_log("error", f"Unknown firmware type '{firmware_type}'. Aborting.", "Main")
+            sys.exit(1)
+            
+    else:
+        send_log("error", "STM32 device not connected. Aborting.", "Device Check")
+        sys.exit(1)
+else:
+    send_log("error", "Firmware download failed, aborting", "Download")
+    sys.exit(1)
+
+# Ensure serial connections are closed
+if ser_log:
+    ser_log.close()
+if ser_listen:
+    ser_listen.close()
