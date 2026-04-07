@@ -1,0 +1,30 @@
+# Build artifacts
+build/
+dist/
+*.exe
+!com0com/*.exe
+!com0com/*.dll
+!BuildVersion/com0com/*.exe
+!BuildVersion/com0com/*.dll
+!Setup_com0com_v2.2.2.0_W7_x64_signed.exe
+!BuildVersion/Setup_com0com_v2.2.2.0_W7_x64_signed.exe
+
+# PyInstaller
+__pycache__/
+*.pyc
+
+# Inno Setup output
+STMFlasher_Installer.exe
+
+# Archives
+*.zip
+
+# Logs
+*.log
+*.txt
+!com0com/ReadMe.txt
+!BuildVersion/com0com/ReadMe.txt
+
+# OS
+Thumbs.db
+Desktop.ini

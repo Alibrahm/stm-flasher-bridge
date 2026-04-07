@@ -1,0 +1,83 @@
+name: Build STM Flasher
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: |
+          pip install pyserial requests pyinstaller
+
+      - name: Build executable with PyInstaller
+        run: |
+          pyinstaller stm32_flasher.spec
+          Copy-Item dist\stm32_flasher.exe BuildVersion\stm32_flasher.exe
+
+      - name: Install Inno Setup
+        run: |
+          choco install innosetup -y
+
+      - name: Build Dev Installer (script version)
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" stmbrowsersilent.iss
+          Rename-Item STMFlasher_Installer.exe STMFlasher_Dev_Installer.exe
+
+      - name: Build Production Installer (exe version)
+        run: |
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" BuildVersion\stmcompiler.iss
+          Move-Item BuildVersion\STMFlasher_Installer.exe STMFlasher_Installer.exe
+
+      - name: Upload Dev Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: STMFlasher_Dev_Installer
+          path: STMFlasher_Dev_Installer.exe
+
+      - name: Upload Production Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: STMFlasher_Installer
+          path: STMFlasher_Installer.exe
+
+      - name: Upload Standalone EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: stm32_flasher_exe
+          path: dist\stm32_flasher.exe
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            STMFlasher_Installer/STMFlasher_Installer.exe
+            STMFlasher_Dev_Installer/STMFlasher_Dev_Installer.exe
+            stm32_flasher_exe/stm32_flasher.exe
+          generate_release_notes: true
