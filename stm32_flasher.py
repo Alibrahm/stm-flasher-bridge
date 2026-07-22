@@ -20,8 +20,19 @@ BAUD_RATE = 115200
 STM32_CLI = r"C:\\Program Files\\STMicroelectronics\\STM32Cube\\STM32CubeProgrammer\\bin\\STM32_Programmer_CLI.exe"
 
 # Memory addresses
-BOOTLOADER_ADDRESSES = ["0x08000000", "0x08040000"]
-PRODUCTION_ADDRESSES = ["0x08004000", "0x08044000"]
+# v5 boards have dual-bank flash and carry a second copy of each image at the
+# bank-2 mirror address. v6 boards' target flash is too small for a mirrored
+# partition and only ever get the first copy.
+ADDRESS_MAP = {
+    "v5": {
+        "bootloader": ["0x08000000", "0x08040000"],
+        "production": ["0x08004000", "0x08044000"],
+    },
+    "v6": {
+        "bootloader": ["0x08000000"],
+        "production": ["0x08004000"],
+    },
+}
 MAX_RETRIES = 10
 
 
@@ -38,12 +49,21 @@ ser_log = init_serial(LOGGING_PORT)  # For logging
 ser_listen = init_serial(LISTENING_PORT)  # For listening
 
 raw_input = sys.argv[1].replace("stmflasher://", "").replace("\\", "/")
+# Chrome canonicalizes bare "scheme://..." URLs that have no explicit path by
+# appending a trailing "/" (WHATWG URL: authority-form URLs default to a "/" path).
+# That lands on whichever query param happens to be last, corrupting its value
+# (e.g. deviceVersion=v6 arrives here as "v6/"). Strip it before parsing so this
+# doesn't silently break whatever ends up last in the query string.
+raw_input = raw_input.rstrip("/")
 params = urllib.parse.parse_qs(raw_input, keep_blank_values=True)
 firmware_type = params.get("firmwareType", ["0"])[0]
 file_name = params.get("fileName", ["firmware.bin"])[0].strip()
 firmware_url = urllib.parse.unquote(
     params.get("url", [""])[0].strip().strip('"'))
 imei = params.get("imei", ["unknown"])[0].strip()
+device_version = params.get("deviceVersion", ["v5"])[0].strip().lower()
+if device_version not in ADDRESS_MAP:
+    device_version = "v5"
 
 # Base directory for storing firmware files
 base_dir = os.getenv("LOCALAPPDATA", os.path.expanduser("~"))
@@ -352,13 +372,15 @@ if download_firmware(firmware_url, firmware_path):
     # time.sleep(3)
 
     if is_stm32_connected():
+        send_log("info", f"Using '{device_version}' address map.", "Main")
         # Check the firmware type to decide whether to erase
         if firmware_type == "1":  # This is the BOOTLOADER
             send_log("info", "Bootloader flash requested, performing full chip erase first.", "Main")
             # Erase ONLY if flashing the bootloader
             if full_chip_erase():
                 send_log("info", "Chip erase successful, proceeding to flash bootloader.", "Main")
-                flash_firmware(firmware_path, BOOTLOADER_ADDRESSES, "Bootloader Flash", final_reset=False)
+                flash_firmware(firmware_path, ADDRESS_MAP[device_version]["bootloader"],
+                               "Bootloader Flash", final_reset=False)
             else:
                 # Erase failed, so we abort the process
                 send_log("error", "Aborting bootloader flash due to chip erase failure.", "Main")
@@ -367,7 +389,7 @@ if download_firmware(firmware_url, firmware_path):
         elif firmware_type == "0":  # This is the PRODUCTION firmware
             send_log("info", "Production flash requested, SKIPPING chip erase.", "Main")
             # Go directly to flashing without erasing
-            flash_firmware(firmware_path, PRODUCTION_ADDRESSES,
+            flash_firmware(firmware_path, ADDRESS_MAP[device_version]["production"],
                            "Production Flash", final_reset=True)
         
         else:

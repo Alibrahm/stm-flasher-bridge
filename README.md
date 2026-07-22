@@ -53,12 +53,23 @@ stmflasher://firmwareType=0&fileName=app.bin&url=https://example.com/fw.bin&imei
 | `fileName` | Any string | Local filename for caching |
 | `url` | URL | Firmware download URL |
 | `imei` | String | Device identifier (creates subfolder for logs/cache) |
+| `deviceVersion` | `v5` (default) or `v6` | Selects the memory map below. Unrecognized/omitted values fall back to `v5`. |
 
 ### Memory Addresses
+
+**v5** — dual-bank flash, each image is mirrored at a bank-2 address:
+
 | Type | Bank 1 | Bank 2 |
 |------|--------|--------|
 | Bootloader | `0x08000000` | `0x08040000` |
 | Production | `0x08004000` | `0x08044000` |
+
+**v6** — single copy only, no bank-2 mirror. Confirmed via `STM32_Programmer_CLI` against real hardware: STM32G07x, 128K flash total (64 × 2K pages) — not the STM32G0B0/512K originally assumed. That flash is too small to fit a mirrored partition; v6's corruption recovery is handled separately, at runtime, via external flash + OTA bootloader logic — see the V6 Bootloader/OTA spec:
+
+| Type | Address | Notes |
+|------|---------|-------|
+| Bootloader | `0x08000000` | 16K |
+| Production | `0x08004000` | Remaining 112K, shared with an internal Security Keys section per the OTA spec — exact split unconfirmed |
 
 ## com0com Driver Note
 
