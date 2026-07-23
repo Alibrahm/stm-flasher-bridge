@@ -16,6 +16,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Read version
+        id: version
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          echo "Version: $version"
+          echo "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Verify tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $tagVersion = "${{ github.ref_name }}".TrimStart('v')
+          $fileVersion = "${{ steps.version.outputs.version }}"
+          if ($tagVersion -ne $fileVersion) {
+            Write-Error "Tag ${{ github.ref_name }} does not match VERSION file ($fileVersion). Update VERSION and retag before releasing."
+            exit 1
+          }
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -36,31 +53,38 @@ jobs:
 
       - name: Build Dev Installer (script version)
         run: |
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" stmbrowsersilent.iss
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=${{ steps.version.outputs.version }}" stmbrowsersilent.iss
           Rename-Item STMFlasher_Installer.exe STMFlasher_Dev_Installer.exe
 
       - name: Build Production Installer (exe version)
         run: |
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" BuildVersion\stmcompiler.iss
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=${{ steps.version.outputs.version }}" BuildVersion\stmcompiler.iss
           Move-Item BuildVersion\STMFlasher_Installer.exe STMFlasher_Installer.exe
+
+      - name: Version-stamp artifact filenames
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          Copy-Item STMFlasher_Dev_Installer.exe "STMFlasher_Dev_Installer_v$v.exe"
+          Copy-Item STMFlasher_Installer.exe "STMFlasher_Installer_v$v.exe"
+          Copy-Item dist\stm32_flasher.exe "dist\stm32_flasher_v$v.exe"
 
       - name: Upload Dev Installer
         uses: actions/upload-artifact@v4
         with:
           name: STMFlasher_Dev_Installer
-          path: STMFlasher_Dev_Installer.exe
+          path: STMFlasher_Dev_Installer_v${{ steps.version.outputs.version }}.exe
 
       - name: Upload Production Installer
         uses: actions/upload-artifact@v4
         with:
           name: STMFlasher_Installer
-          path: STMFlasher_Installer.exe
+          path: STMFlasher_Installer_v${{ steps.version.outputs.version }}.exe
 
       - name: Upload Standalone EXE
         uses: actions/upload-artifact@v4
         with:
           name: stm32_flasher_exe
-          path: dist\stm32_flasher.exe
+          path: dist\stm32_flasher_v${{ steps.version.outputs.version }}.exe
 
   release:
     needs: build
@@ -77,7 +101,7 @@ jobs:
         uses: softprops/action-gh-release@v1
         with:
           files: |
-            STMFlasher_Installer/STMFlasher_Installer.exe
-            STMFlasher_Dev_Installer/STMFlasher_Dev_Installer.exe
-            stm32_flasher_exe/stm32_flasher.exe
+            STMFlasher_Installer/STMFlasher_Installer_v*.exe
+            STMFlasher_Dev_Installer/STMFlasher_Dev_Installer_v*.exe
+            stm32_flasher_exe/stm32_flasher_v*.exe
           generate_release_notes: true

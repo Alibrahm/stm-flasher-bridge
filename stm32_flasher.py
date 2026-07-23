@@ -13,6 +13,22 @@ import threading
 if sys.stdout:
     sys.stdout.reconfigure(encoding="utf-8")
 
+
+def _read_version():
+    # VERSION is the single source of truth for the whole project (installers,
+    # exe, releases). PyInstaller bundles it as a data file (see .spec), extracted
+    # to sys._MEIPASS at runtime; running the .py directly reads it alongside the
+    # script instead. Either way this never needs to be hand-edited here.
+    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(base_dir, "VERSION"), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return "0.0.0-unknown"
+
+
+__version__ = _read_version()
+
 # Serial Port Configuration
 LOGGING_PORT = "COM88"
 LISTENING_PORT = "COM99"
@@ -175,6 +191,8 @@ def listen_for_data():
 listen_thread = threading.Thread(target=listen_for_data)
 listen_thread.daemon = True
 listen_thread.start()
+
+send_log("info", f"STM Flasher v{__version__} starting.", "Main")
 
 if not firmware_url:
     send_log("error", "Missing firmware URL", "Parameter Parsing")

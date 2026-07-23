@@ -1,6 +1,13 @@
+; MyAppVersion is passed at build time: ISCC.exe /DMyAppVersion=1.6.0 stmcompiler.iss
+; (see .github/workflows/build.yml, sourced from the VERSION file at repo root).
+; Falls back to 0.0.0-dev for ad-hoc local builds that don't pass /D.
+#ifndef MyAppVersion
+  #define MyAppVersion "0.0.0-dev"
+#endif
+
 [Setup]
 AppName=STM Flasher Bridge
-AppVersion=1.6
+AppVersion={#MyAppVersion}
 DefaultDirName={localappdata}\STMFlasher
 DefaultGroupName=STM Flasher
 OutputDir=.

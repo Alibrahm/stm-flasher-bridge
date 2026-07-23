@@ -5,7 +5,7 @@ a = Analysis(
     ['stm32_flasher.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('VERSION', '.')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

@@ -87,11 +87,28 @@ The v2.2.2.0 driver signature predates Microsoft's kernel-mode driver policy cha
 ├── stm32_flasher.spec        # PyInstaller build spec
 ├── stmbrowsersilent.iss      # Inno Setup installer (dev/script version)
 ├── setup_com_ports.bat       # Manual COM port setup utility
+├── VERSION                   # Single source of truth for the release version (semver)
+├── CHANGELOG.md               # Human-readable history of what shipped in each release
 ├── com0com/                  # v2.2.2.0 driver files (bundled)
 └── BuildVersion/
     ├── stmcompiler.iss       # Inno Setup installer (production/exe version)
     └── com0com/              # v2.2.2.0 driver files (bundled)
 ```
+
+## Versioning & Releases
+
+This project follows [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`). The `VERSION` file at the repo root is the only place the number is hand-edited — everything else derives from it at build time:
+
+- The exe reads it at runtime (bundled as a PyInstaller data file) and logs it on startup.
+- Both Inno Setup installers receive it via `/DMyAppVersion=...` from CI, so `AppVersion` can never drift between the dev and production installer again.
+- On a tag push, CI checks the tag against `VERSION` and fails the build if they don't match, before spending time compiling anything.
+
+To cut a release:
+1. Bump `VERSION` (e.g. `1.6.0` → `1.6.1`) and add an entry to `CHANGELOG.md`.
+2. Commit, then tag and push: `git tag v1.6.1 && git push origin v1.6.1`.
+3. CI builds the exe and both installers, stamps the version into their filenames, and publishes them to a GitHub Release automatically.
+
+For a local one-off build without cutting a release, `iscc stmbrowsersilent.iss` (no `/D` flag) still works — it falls back to `0.0.0-dev`.
 
 ## Uninstall
 
