@@ -13,6 +13,13 @@ import threading
 if sys.stdout:
     sys.stdout.reconfigure(encoding="utf-8")
 
+# This app is built windowed (console=False) so it never shows its own window,
+# but that alone doesn't stop child processes it spawns via subprocess.run(...)
+# from popping up their own console (most visibly with shell=True, which runs
+# the command through cmd.exe). Pass this on every subprocess.run(...) call in
+# this file to keep those invisible too.
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+
 
 def _read_version():
     # VERSION is the single source of truth for the whole project (installers,
@@ -61,6 +68,47 @@ def init_serial(port):
         return None
 
 
+def kill_stale_instances():
+    """Terminate any other running stm32_flasher.exe process before doing any
+    work. Each browser step (bootloader/production flash) launches a fresh
+    instance via the stmflasher:// protocol handler, but this .exe is built
+    windowed (no console, no taskbar entry) - if the browser tab is refreshed
+    or closed mid-flash, the previous instance keeps running invisibly and can
+    still be holding COM88/COM99 or the ST-Link/SWD interface, blocking the
+    new one from starting cleanly. Only acts when frozen (a real .exe with a
+    stable, recognizable process name); skipped when run as a plain script,
+    since sys.executable would just be python.exe there and killing by that
+    name would affect unrelated processes.
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    current_pid = os.getpid()
+    exe_name = os.path.basename(sys.executable)
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {exe_name}", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW
+        )
+        for line in result.stdout.strip().splitlines():
+            parts = [p.strip('"') for p in line.split('","')]
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[1])
+            except ValueError:
+                continue
+            if pid != current_pid:
+                subprocess.run(
+                    ["taskkill", "/PID", str(pid), "/F"],
+                    capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW
+                )
+    except Exception:
+        pass  # best-effort - never block startup on this
+
+
+kill_stale_instances()
+
+
 ser_log = init_serial(LOGGING_PORT)  # For logging
 ser_listen = init_serial(LISTENING_PORT)  # For listening
 
@@ -81,17 +129,23 @@ device_version = params.get("deviceVersion", ["v5"])[0].strip().lower()
 if device_version not in ADDRESS_MAP:
     device_version = "v5"
 
-# Base directory for storing firmware files
+# Base directory for storing firmware files. Firmware binaries are cached by
+# filename only - shared across every device that flashes the same SKU/version -
+# rather than per-IMEI. The previous per-IMEI layout meant every new device
+# re-downloaded the identical firmware binary from scratch, even though the same
+# file had just been downloaded moments earlier for the last device on this same
+# production run, wasting a full download per device instead of just once.
 base_dir = os.getenv("LOCALAPPDATA", os.path.expanduser("~"))
-imei_dir = os.path.join(base_dir, "STMFlasher", imei)
-# Ensure IMEI directory exists
-os.makedirs(imei_dir, exist_ok=True)
-# Ensure Production and Bootloader subdirectories exist within the IMEI directory
-production_dir = os.path.join(imei_dir, "Production")
-bootloader_dir = os.path.join(imei_dir, "Bootloader")
+firmware_root = os.path.join(base_dir, "STMFlasher", "Firmware")
+production_dir = os.path.join(firmware_root, "Production")
+bootloader_dir = os.path.join(firmware_root, "Bootloader")
 os.makedirs(production_dir, exist_ok=True)
 os.makedirs(bootloader_dir, exist_ok=True)
-# Log file path
+
+# Per-device directory: only the log lives here now, kept separate from the
+# shared firmware cache above since it's a legitimate per-device audit trail.
+imei_dir = os.path.join(base_dir, "STMFlasher", imei)
+os.makedirs(imei_dir, exist_ok=True)
 log_file_path = os.path.join(imei_dir, "log.txt")
 # Target directory for firmware download based on firmware type
 target_directory = production_dir if firmware_type == "0" else bootloader_dir
@@ -211,6 +265,14 @@ def download_firmware(url, path, retries=9):
     send_log("info", "Firmware file does not exist, downloading...",
              "Download", {"url": url})
 
+    # Download to a temp file and only move it into place once it's fully
+    # verified - a process killed mid-download (e.g. by kill_stale_instances on
+    # the next invocation) then leaves only an orphaned .part file, never a
+    # truncated file at `path` itself. That matters more now that the cache is
+    # shared across every device: a corrupt cached file would otherwise poison
+    # every subsequent device using the same firmware, not just one.
+    tmp_path = path + ".part"
+
     for attempt in range(retries + 1):
         try:
             response = requests.get(url, stream=True, timeout=10)
@@ -218,20 +280,24 @@ def download_firmware(url, path, retries=9):
                 total_size = int(response.headers.get('Content-Length', 0))
                 downloaded_size = 0
 
-                with open(path, "wb") as f:
+                with open(tmp_path, "wb") as f:
                     for chunk in response.iter_content(chunk_size=8192):
                         if chunk:
                             f.write(chunk)
                             downloaded_size += len(chunk)
 
                 if downloaded_size == total_size:
+                    os.replace(tmp_path, path)  # atomic on the same filesystem
                     send_log("success", "Firmware downloaded successfully", "Download", {
                         "path": path, "size": downloaded_size})
                     return True
                 else:
                     send_log("error", "Download incomplete", "Download", {
                         "expected_size": total_size, "downloaded_size": downloaded_size})
-                    os.remove(path)
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
             else:
                 send_log("error", "Download failed", "Download",
                          {"status_code": response.status_code})
@@ -247,17 +313,6 @@ def download_firmware(url, path, retries=9):
     return False
 
 
-def is_stm32_connected():
-    try:
-        result = subprocess.run(
-            f'"{STM32_CLI}" -l', capture_output=True, text=True, check=True, shell=True)
-        return "ST-LINK" in result.stdout
-    except subprocess.CalledProcessError as e:
-        send_log("error", "STM32 connection check failed",
-                 "Device Check", str(e))
-        return False
-
-
 def full_chip_erase(retries=3):
     """
     Performs a full chip erase of the STM32 microcontroller.
@@ -270,7 +325,8 @@ def full_chip_erase(retries=3):
             "info", f"Erase attempt {attempt + 1}/{retries}", "Chip Erase")
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, shell=True, timeout=30)
+                cmd, capture_output=True, text=True, shell=True, timeout=30,
+                creationflags=NO_WINDOW)
 
             if "Mass erase successfully achieved" in result.stdout:
                 send_log(
@@ -320,7 +376,8 @@ def flash_firmware(path, addresses, stage, retries=10, final_reset=False):
 
             try:
                 result = subprocess.run(
-                    cmd, capture_output=True, text=True, shell=True, timeout=90
+                    cmd, capture_output=True, text=True, shell=True, timeout=90,
+                    creationflags=NO_WINDOW
                 )
                 stdout = (result.stdout or "").strip()
                 stderr = (result.stderr or "").strip()
@@ -354,7 +411,8 @@ def flash_firmware(path, addresses, stage, retries=10, final_reset=False):
                 reset_cmd = f'"{STM32_CLI}" -c port=SWD -rst'
                 try:
                     reset_result = subprocess.run(
-                        reset_cmd, capture_output=True, text=True, shell=True, timeout=10
+                        reset_cmd, capture_output=True, text=True, shell=True, timeout=10,
+                        creationflags=NO_WINDOW
                     )
                     if reset_result.returncode == 0:
                         send_log("success", "Device reset successfully.", stage)
@@ -387,35 +445,38 @@ def flash_firmware(path, addresses, stage, retries=10, final_reset=False):
 # Main execution logic
 if download_firmware(firmware_url, firmware_path):
     send_log("info", "Download successful, starting flashing process", "Main")
-    # time.sleep(3)
+    send_log("info", f"Using '{device_version}' address map.", "Main")
 
-    if is_stm32_connected():
-        send_log("info", f"Using '{device_version}' address map.", "Main")
-        # Check the firmware type to decide whether to erase
-        if firmware_type == "1":  # This is the BOOTLOADER
-            send_log("info", "Bootloader flash requested, performing full chip erase first.", "Main")
-            # Erase ONLY if flashing the bootloader
-            if full_chip_erase():
-                send_log("info", "Chip erase successful, proceeding to flash bootloader.", "Main")
-                flash_firmware(firmware_path, ADDRESS_MAP[device_version]["bootloader"],
-                               "Bootloader Flash", final_reset=False)
-            else:
-                # Erase failed, so we abort the process
-                send_log("error", "Aborting bootloader flash due to chip erase failure.", "Main")
-                sys.exit(1)
-
-        elif firmware_type == "0":  # This is the PRODUCTION firmware
-            send_log("info", "Production flash requested, SKIPPING chip erase.", "Main")
-            # Go directly to flashing without erasing
-            flash_firmware(firmware_path, ADDRESS_MAP[device_version]["production"],
-                           "Production Flash", final_reset=True)
-        
+    # No separate "is the device connected" pre-check here anymore - it used
+    # to call `STM32_Programmer_CLI -l` first, which consistently took ~26-28s
+    # to enumerate the probe on this setup, paid in full on every single
+    # invocation (twice per device: once for bootloader, once for production)
+    # even when the device was already connected and about to be flashed
+    # successfully. full_chip_erase() and flash_firmware() below already have
+    # to connect to the ST-Link as part of their own -e/-w commands, so this
+    # was pure duplicated work - a genuinely disconnected device now surfaces
+    # as a failure from those commands' own retry loops instead.
+    # Check the firmware type to decide whether to erase
+    if firmware_type == "1":  # This is the BOOTLOADER
+        send_log("info", "Bootloader flash requested, performing full chip erase first.", "Main")
+        # Erase ONLY if flashing the bootloader
+        if full_chip_erase():
+            send_log("info", "Chip erase successful, proceeding to flash bootloader.", "Main")
+            flash_firmware(firmware_path, ADDRESS_MAP[device_version]["bootloader"],
+                           "Bootloader Flash", final_reset=False)
         else:
-            send_log("error", f"Unknown firmware type '{firmware_type}'. Aborting.", "Main")
+            # Erase failed, so we abort the process
+            send_log("error", "Aborting bootloader flash due to chip erase failure.", "Main")
             sys.exit(1)
-            
+
+    elif firmware_type == "0":  # This is the PRODUCTION firmware
+        send_log("info", "Production flash requested, SKIPPING chip erase.", "Main")
+        # Go directly to flashing without erasing
+        flash_firmware(firmware_path, ADDRESS_MAP[device_version]["production"],
+                       "Production Flash", final_reset=True)
+
     else:
-        send_log("error", "STM32 device not connected. Aborting.", "Device Check")
+        send_log("error", f"Unknown firmware type '{firmware_type}'. Aborting.", "Main")
         sys.exit(1)
 else:
     send_log("error", "Firmware download failed, aborting", "Download")
