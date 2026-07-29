@@ -13,5 +13,5 @@ All notable changes to this project are documented here. Format follows [Keep a 
 ### Fixed
 - Chrome canonicalizes bare `stmflasher://...` URLs with no explicit path by appending a trailing `/`, which landed on whichever query parameter was last and silently corrupted it (`deviceVersion=v6` arrived as `v6/`). Stripped defensively before parsing.
 
-[Unreleased]: https://github.com/Alibrahm/stm-flasher-bridge/compare/v1.6.0...HEAD
-[1.6.0]: https://github.com/Alibrahm/stm-flasher-bridge/releases/tag/v1.6.0
+[Unreleased]: https://github.com/ecoa-dev-team/stm-flasher/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/ecoa-dev-team/stm-flasher/releases/tag/v1.6.0
